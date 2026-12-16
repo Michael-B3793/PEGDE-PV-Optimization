@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from math import factorial
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -11,7 +13,7 @@ import pandas as pd
 try:
     from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
     from sklearn.preprocessing import StandardScaler
-except ImportError as exc:  # pragma: no cover - local environment dependency guard
+except ImportError as exc:
     StandardScaler = None
     _SKLEARN_IMPORT_ERROR = exc
 else:
@@ -23,7 +25,7 @@ os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 try:
     import tensorflow as tf
     from tensorflow import keras
-except Exception as exc:  # pragma: no cover - local environment dependency guard
+except Exception as exc:
     tf = None
     keras = None
     _TENSORFLOW_IMPORT_ERROR = exc
@@ -47,9 +49,9 @@ RESPONSE_TARGETS = ["pegde"]
 @dataclass(frozen=True)
 class ResponseModelConfig:
     random_state: int = 42
-    epochs: int = 100
+    epochs: int = 180
     batch_size: int = 32
-    patience: int = 45
+    patience: int = 60
     learning_rate: float = 0.001
     attention_heads: int = 2
     attention_key_dim: int = 8
@@ -58,6 +60,8 @@ class ResponseModelConfig:
     latent_dim: int = 8
     dropout: float = 0.2
     adversarial_weight: float = 0.5
+    low_conc_weight_boost: float = 5.0
+    low_conc_decay_scale: float = 0.6
     verbose: bool = True
     progress_every: int = 1
 
@@ -101,7 +105,6 @@ def _keras_infer(model: keras.Model, values: np.ndarray) -> np.ndarray:
 
 
 class PerturbationMLPRegressor:
-    """Attention neural regressor with GradientTape-based input adversarial training."""
 
     model_name = "Attention adversarial neural network"
 
@@ -121,6 +124,10 @@ class PerturbationMLPRegressor:
     @staticmethod
     def _mse(y_true: tf.Tensor, y_pred: tf.Tensor) -> tf.Tensor:
         return tf.reduce_mean(tf.square(y_true - y_pred))
+
+    @staticmethod
+    def _weighted_mse(y_true: tf.Tensor, y_pred: tf.Tensor, weights: tf.Tensor) -> tf.Tensor:
+        return tf.reduce_mean(weights * tf.square(y_true - y_pred))
 
     def _build_model(
         self,
@@ -187,6 +194,7 @@ class PerturbationMLPRegressor:
         model: keras.Model,
         train_x: np.ndarray,
         train_y: np.ndarray,
+        train_weights: np.ndarray,
         val_x: np.ndarray,
         val_y: np.ndarray,
         epsilon: float,
@@ -194,10 +202,11 @@ class PerturbationMLPRegressor:
         optimizer = keras.optimizers.Adam(learning_rate=self.config.learning_rate)
         train_x_tf = tf.convert_to_tensor(train_x, dtype=tf.float32)
         train_y_tf = tf.convert_to_tensor(train_y, dtype=tf.float32)
+        train_w_tf = tf.convert_to_tensor(train_weights, dtype=tf.float32)
         val_x_tf = tf.convert_to_tensor(val_x, dtype=tf.float32)
         val_y_tf = tf.convert_to_tensor(val_y, dtype=tf.float32)
         dataset = (
-            tf.data.Dataset.from_tensor_slices((train_x_tf, train_y_tf))
+            tf.data.Dataset.from_tensor_slices((train_x_tf, train_y_tf, train_w_tf))
             .shuffle(buffer_size=len(train_x), seed=self.config.random_state, reshuffle_each_iteration=True)
             .batch(self.config.batch_size)
         )
@@ -211,11 +220,11 @@ class PerturbationMLPRegressor:
             clean_losses = []
             adv_losses = []
             total_losses = []
-            for batch_x, batch_y in dataset:
+            for batch_x, batch_y, batch_w in dataset:
                 with tf.GradientTape() as input_tape:
                     input_tape.watch(batch_x)
                     watched_pred = model(batch_x, training=True)
-                    watched_loss = self._mse(batch_y, watched_pred)
+                    watched_loss = self._weighted_mse(batch_y, watched_pred, batch_w)
                 input_grad = input_tape.gradient(watched_loss, batch_x)
                 if input_grad is None:
                     input_grad = tf.zeros_like(batch_x)
@@ -224,8 +233,8 @@ class PerturbationMLPRegressor:
                 with tf.GradientTape() as model_tape:
                     clean_pred = model(batch_x, training=True)
                     adv_pred = model(batch_x_adv, training=True)
-                    clean_loss = self._mse(batch_y, clean_pred)
-                    adv_loss = self._mse(batch_y, adv_pred)
+                    clean_loss = self._weighted_mse(batch_y, clean_pred, batch_w)
+                    adv_loss = self._weighted_mse(batch_y, adv_pred, batch_w)
                     reg_loss = tf.add_n(model.losses) if model.losses else 0.0
                     total_loss = clean_loss + self.config.adversarial_weight * adv_loss + reg_loss
                 grads = model_tape.gradient(total_loss, model.trainable_variables)
@@ -298,6 +307,11 @@ class PerturbationMLPRegressor:
         x_val_scaled = self.feature_scaler.transform(x_val)
         y_val_scaled = self.target_scaler.transform(y_val)
 
+        raw_weights = 1.0 + self.config.low_conc_weight_boost * np.exp(
+            -y_train[:, 0] / self.config.low_conc_decay_scale
+        )
+        train_weights = (raw_weights / np.mean(raw_weights)).astype("float32").reshape(-1, 1)
+
         hidden_options = ((self.config.ffn_units, self.config.latent_dim),)
         l2_options = (1e-3,)
         epsilon_options = (0.02,)
@@ -323,6 +337,7 @@ class PerturbationMLPRegressor:
                         model,
                         x_train_scaled.astype("float32"),
                         y_train_scaled.astype("float32"),
+                        train_weights,
                         x_val_scaled.astype("float32"),
                         y_val_scaled.astype("float32"),
                         epsilon=epsilon,
@@ -338,6 +353,47 @@ class PerturbationMLPRegressor:
         self.model = best[4]
         self.encoder = best[5]
         self.training_history = best[6]
+        return self
+
+    def save_weights(self, weights_dir: Path) -> Path:
+        if self.model is None:
+            raise RuntimeError("The attention adversarial model is not fitted.")
+        weights_dir = Path(weights_dir)
+        weights_dir.mkdir(parents=True, exist_ok=True)
+        weights_path = weights_dir / "attention_model.weights.h5"
+        self.model.save_weights(weights_path)
+        meta = {
+            "selected_l2": self.selected_l2,
+            "selected_epsilon": self.selected_epsilon,
+            "selected_hidden_layers": list(self.selected_hidden_layers or ()),
+        }
+        (weights_dir / "attention_model_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return weights_path
+
+    def load_weights(self, weights_dir: Path, x_train: np.ndarray, y_train: np.ndarray) -> "PerturbationMLPRegressor":
+        weights_dir = Path(weights_dir)
+        weights_path = weights_dir / "attention_model.weights.h5"
+        if not weights_path.exists():
+            raise FileNotFoundError(f"Saved weights not found: {weights_path}")
+        meta_path = weights_dir / "attention_model_meta.json"
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.selected_l2 = float(meta.get("selected_l2", 1e-3))
+            self.selected_epsilon = float(meta.get("selected_epsilon", 0.02))
+            self.selected_hidden_layers = tuple(meta.get("selected_hidden_layers", [self.config.ffn_units, self.config.latent_dim]))
+        else:
+            self.selected_l2 = 1e-3
+            self.selected_epsilon = 0.02
+            self.selected_hidden_layers = (self.config.ffn_units, self.config.latent_dim)
+
+        self.feature_scaler.fit(x_train)
+        self.target_scaler.fit(y_train)
+        self.model, self.encoder = self._build_model(
+            n_features=x_train.shape[1],
+            n_targets=y_train.shape[1],
+            l2=self.selected_l2,
+        )
+        self.model.load_weights(weights_path)
         return self
 
     def encode(self, x: np.ndarray) -> np.ndarray:
@@ -369,6 +425,8 @@ def build_response_model_table(dense: pd.DataFrame, split_data: pd.DataFrame) ->
 def train_response_model(
     response_table: pd.DataFrame,
     config: ResponseModelConfig = ResponseModelConfig(),
+    weights_dir: Path | None = None,
+    retrain: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, PerturbationMLPRegressor]:
     train = response_table.loc[response_table["split"] == "train"]
     val = response_table.loc[response_table["split"] == "validation"]
@@ -377,7 +435,18 @@ def train_response_model(
     y_train = train[RESPONSE_TARGETS].to_numpy(dtype=float)
     x_val = val[RESPONSE_FEATURES].to_numpy(dtype=float)
     y_val = val[RESPONSE_TARGETS].to_numpy(dtype=float)
-    model = PerturbationMLPRegressor(config=config).fit(x_train, y_train, x_val, y_val)
+    model = PerturbationMLPRegressor(config=config)
+    weights_path = Path(weights_dir) / "attention_model.weights.h5" if weights_dir is not None else None
+    if weights_path is not None and weights_path.exists() and not retrain:
+        if config.verbose:
+            print(f"Loading saved weights from {weights_path}", flush=True)
+        model.load_weights(Path(weights_dir), x_train, y_train)
+    else:
+        model.fit(x_train, y_train, x_val, y_val)
+        if weights_dir is not None:
+            saved_path = model.save_weights(Path(weights_dir))
+            if config.verbose:
+                print(f"Saved model weights to {saved_path}", flush=True)
 
     prediction_rows = []
     metric_rows = []
@@ -491,7 +560,6 @@ def exact_shapley_values(
     feature_cols: list[str] | None = None,
     target_col: str | None = None,
 ) -> pd.DataFrame:
-    """Compute exact baseline Shapley values for one or all output targets."""
     if feature_cols is None:
         feature_cols = RESPONSE_FEATURES
     target_cols = RESPONSE_TARGETS if target_col is None else [target_col]

@@ -13,7 +13,6 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from pegde_analysis.data import find_input_file, load_dataset
-from pegde_analysis.report import write_report
 from pegde_analysis.response_model import (
     ResponseModelConfig,
     build_training_history_table,
@@ -26,7 +25,6 @@ from pegde_analysis.training import SplitConfig, make_random_split
 
 
 def build_interpolation_grid(x: np.ndarray, step: float) -> np.ndarray:
-    """Build a fixed-step grid while preserving all original x values."""
     x = np.asarray(x, dtype=float)
     xmin = float(np.min(x))
     xmax = float(np.max(x))
@@ -81,6 +79,8 @@ def main() -> None:
     parser.add_argument("--random-state", type=int, default=42, help="Random seed for train/validation/test split.")
     parser.add_argument("--train-frac", type=float, default=0.70, help="Training fraction for interpolated data.")
     parser.add_argument("--val-frac", type=float, default=0.15, help="Validation fraction for interpolated data.")
+    parser.add_argument("--weights-dir", default=None, help="Directory for saved model weights (default: <output>/weights).")
+    parser.add_argument("--retrain", action="store_true", help="Force retraining even if saved weights exist.")
     args = parser.parse_args()
 
     input_file = find_input_file(ROOT, args.input)
@@ -104,9 +104,12 @@ def main() -> None:
     )
     response_table = build_response_model_table(dense, split_data)
     response_config = ResponseModelConfig(random_state=args.random_state)
+    weights_dir = Path(args.weights_dir) if args.weights_dir else output_dir / "weights"
     response_metrics, response_predictions, response_latent, response_model = train_response_model(
         response_table,
         config=response_config,
+        weights_dir=weights_dir,
+        retrain=args.retrain,
     )
     selected_model = response_model.model_name
     training_history = build_training_history_table(response_model)
@@ -121,22 +124,11 @@ def main() -> None:
     response_metrics.to_csv(tables_dir / "standardized_mlp_metrics.csv", index=False, encoding="utf-8-sig")
     response_predictions.to_csv(tables_dir / "standardized_mlp_predictions.csv", index=False, encoding="utf-8-sig")
     response_latent.to_csv(tables_dir / "standardized_mlp_latent_features.csv", index=False, encoding="utf-8-sig")
-    training_history.to_csv(tables_dir / "attention_adversarial_training_history.csv", index=False, encoding="utf-8-sig")
+    if not training_history.empty:
+        training_history.to_csv(tables_dir / "attention_adversarial_training_history.csv", index=False, encoding="utf-8-sig")
     shap_values.to_csv(tables_dir / "standardized_mlp_shap_values.csv", index=False, encoding="utf-8-sig")
     selected_curve.to_csv(tables_dir / "selected_model_curve.csv", index=False, encoding="utf-8-sig")
     opt_summary.to_csv(tables_dir / "optimization_summary.csv", index=False, encoding="utf-8-sig")
-
-    split_counts = split_data["split"].value_counts().to_dict()
-    write_report(
-        output_dir / "report.md",
-        input_file,
-        df,
-        best_row,
-        practical_window,
-        ml_metrics=response_metrics,
-        selected_model=selected_model,
-        split_counts=split_counts,
-    )
 
     print("PEGDE analysis complete.")
     print(f"Input: {input_file}")

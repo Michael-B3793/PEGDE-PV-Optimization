@@ -48,13 +48,6 @@ def make_concentration_block_split(
     val_frac: float = 0.15,
     random_state: int = 42,
 ) -> pd.DataFrame:
-    """
-    Split interpolated data by PEGDE concentration blocks.
-
-    Test set is a completely held-out concentration interval.
-    Validation set is randomly sampled from the remaining non-test region.
-    Training set is the rest.
-    """
     if "pegde" not in dense.columns:
         raise ValueError("Column 'pegde' is required.")
     if target_col not in dense.columns:

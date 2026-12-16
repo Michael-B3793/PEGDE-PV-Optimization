@@ -85,10 +85,3 @@ Tables:
 - `outputs/tables/selected_model_curve.csv`
 - `outputs/tables/optimization_summary.csv`
 
-Report:
-
-- `outputs/report.md`
-
-## Interpretation Rule
-
-The random split is performed on interpolated data, not independent experimental repeats. Treat the result as inverse model fitting on the interpolated response surface, not as strict external generalization. The recommended next experiment is to add replicate devices around the predicted high-performance window.

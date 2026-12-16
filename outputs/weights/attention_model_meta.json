@@ -1,0 +1,8 @@
+{
+  "selected_l2": 0.001,
+  "selected_epsilon": 0.02,
+  "selected_hidden_layers": [
+    16,
+    8
+  ]
+}
